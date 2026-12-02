@@ -3,5 +3,5 @@ ansible-lint==26.11.1
 molecule==26.11.1
 molecule-plugins[docker]==26.11.0
 json5==0.17.3
-uv==0.13.10
+uv==0.13.12
 pre-commit==4.7.0
