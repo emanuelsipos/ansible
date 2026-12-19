@@ -45,51 +45,82 @@
   register: _tailscale_dns_resolved_dropin_content
   when: _tailscale_dns_resolved_dropin.stat.exists | default(false)
 
-- name: Inspect the DHCP lease directory
-  ansible.builtin.stat:
-    path: "{{ tailscale_dns_dhcp_lease_dir }}"
-  register: _tailscale_dns_dhcp_lease_dir
-  when: tailscale_dns_bootstrap_from_dhcp | bool
+- name: Refresh default uplink interface facts
+  ansible.builtin.setup:
+    gather_subset:
+      - '!all'
+      - '!min'
+      - network
 
-- name: Find DHCP lease files
-  ansible.builtin.find:
-    paths: "{{ tailscale_dns_dhcp_lease_dir }}"
-    patterns: "{{ tailscale_dns_dhcp_lease_patterns }}"
-    file_type: file
-    recurse: false
-  register: _tailscale_dns_dhcp_lease_files
-  when:
-    - tailscale_dns_bootstrap_from_dhcp | bool
-    - _tailscale_dns_dhcp_lease_dir.stat.isdir | default(false)
-
-- name: Read DHCP lease files
-  ansible.builtin.slurp:
-    src: "{{ item.path }}"
-  loop: "{{ _tailscale_dns_dhcp_lease_files.files | default([]) }}"
-  register: _tailscale_dns_dhcp_lease_contents
-  no_log: true
-
-- name: Extract the latest DHCP nameservers from each lease file
+- name: Initialize live uplink DNS discovery
   ansible.builtin.set_fact:
-    _tailscale_dns_dhcp_nameserver_candidates: >-
+    _tailscale_dns_uplink_interfaces: []
+    _tailscale_dns_live_nameserver_candidates: []
+
+- name: Select default uplinks excluding virtual bridge and Tailscale interfaces
+  ansible.builtin.set_fact:
+    _tailscale_dns_uplink_interfaces: "{{ _tailscale_dns_uplink_interfaces + [item] }}"
+  loop: >-
+    {{
+      [ansible_facts.default_ipv4.interface | default(''), ansible_facts.default_ipv6.interface | default('')]
+      | unique
+      | select('match', '^[A-Za-z0-9_.-]+$')
+      | reject('match', '^(?:tailscale|docker|bridge|br[0-9_-]|virbr|veth)')
+      | list
+    }}
+  when: (ansible_facts[item] | default({})).type | default('') != 'bridge'
+
+- name: Query published DNS on each default uplink
+  ansible.builtin.command:
+    argv:
+      - resolvectl
+      - --no-pager
+      - dns
+      - "{{ item }}"
+  environment:
+    LC_ALL: C
+  loop: "{{ _tailscale_dns_uplink_interfaces }}"
+  register: _tailscale_dns_link_dns
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Extract published per-link DNS addresses
+  ansible.builtin.set_fact:
+    _tailscale_dns_live_nameserver_candidates: >-
       {{
-        _tailscale_dns_dhcp_nameserver_candidates | default([])
+        _tailscale_dns_live_nameserver_candidates
         + (
-          item.content
-          | b64decode
-          | regex_findall('(?mi)^[ \\t]*(?:option[ \\t]+)?(?:domain-name-servers|dhcp6[.]name-servers)[ \\t]+([^;]+);')
-          | last
-          | default('')
-          | regex_findall(_tailscale_dns_dhcp_address_token_pattern)
+          item.stdout | default('')
+          | regex_findall('(?m)^Link [0-9]+ [(]' + (item.item | regex_escape) + '[)]:[ \t]*([^\n]*)$')
+          | map('split')
+          | flatten
         )
       }}
-  loop: "{{ _tailscale_dns_dhcp_lease_contents.results | default([]) }}"
-  no_log: true
+  loop: "{{ _tailscale_dns_link_dns.results }}"
+  when: item.rc | default(1) == 0
+
+- name: Distinguish successful DNS queries from query failures
+  ansible.builtin.set_fact:
+    _tailscale_dns_link_queries_succeeded: >-
+      {{
+        _tailscale_dns_link_dns.results | length > 0
+        and _tailscale_dns_link_dns.results | selectattr('rc', 'defined') | list | length
+            == _tailscale_dns_link_dns.results | length
+        and _tailscale_dns_link_dns.results | rejectattr('rc', 'equalto', 0) | list | length == 0
+      }}
 
 - name: Inspect the resolved configuration ownership marker
   ansible.builtin.stat:
     path: "{{ tailscale_dns_state_marker }}"
   register: _tailscale_dns_state_marker
+
+- name: Read the legacy ownership marker
+  ansible.builtin.slurp:
+    src: "{{ tailscale_dns_state_marker }}"
+  register: _tailscale_dns_legacy_marker_content
+  when:
+    - _tailscale_dns_state_marker.stat.exists | default(false)
 
 - name: Determine whether DNS migration is needed
   ansible.builtin.set_fact:
@@ -106,6 +137,13 @@
         (tailscale_dns_bootstrap_nameservers | length > 0)
         or (tailscale_dns_bootstrap_search_domains | length > 0)
       }}
+    _tailscale_dns_inferred_bootstrap_owned: >-
+      {{
+        (
+          (_tailscale_dns_resolved_dropin_content.content | default('') | b64decode).splitlines()
+          | first | default('')
+        ) == _tailscale_dns_inferred_bootstrap_comment
+      }}
 
 - name: Extract bootstrap resolver candidates
   ansible.builtin.set_fact:
@@ -113,43 +151,14 @@
       {{
         _tailscale_dns_resolv_conf_before_content.content | default('')
         | b64decode
-        | regex_findall('(?m)^\\s*nameserver\\s+([^\\s#]+)')
-        | map('lower')
+        | regex_findall('(?m)^\s*nameserver\s+([^\s#]+)')
         | list
       }}
     _tailscale_dns_search_domain_candidates: >-
       {{
         _tailscale_dns_resolv_conf_before_content.content | default('')
         | b64decode
-        | regex_findall('(?m)^\\s*(?:search|domain)\\s+([^#\\n]+)')
-        | map('split')
-        | flatten
-        | map('lower')
-        | list
-      }}
-
-- name: Add DHCP lease resolver candidates
-  ansible.builtin.set_fact:
-    _tailscale_dns_nameserver_candidates: >-
-      {{
-        _tailscale_dns_nameserver_candidates
-        + (_tailscale_dns_dhcp_nameserver_candidates | default([]))
-      }}
-    _tailscale_dns_dropin_nameserver_candidates: >-
-      {{
-        _tailscale_dns_resolved_dropin_content.content | default('')
-        | b64decode
-        | regex_findall('(?m)^\s*DNS\s*=\s*([^#\n]+)')
-        | map('split')
-        | flatten
-        | map('lower')
-        | list
-      }}
-    _tailscale_dns_dropin_search_domain_candidates: >-
-      {{
-        _tailscale_dns_resolved_dropin_content.content | default('')
-        | b64decode
-        | regex_findall('(?m)^\s*Domains\s*=\s*([^#\n]+)')
+        | regex_findall('(?m)^\s*(?:search|domain)\s+([^#\n]+)')
         | map('split')
         | flatten
         | map('lower')
@@ -161,38 +170,19 @@
     _tailscale_dns_derived_nameservers: >-
       {{
         _tailscale_dns_nameserver_candidates
-        | select('match', _tailscale_dns_valid_address_pattern)
-        | reject('match', '^127(?:\\.\\d{1,3}){3}$')
-        | reject('match', '^::ffff:127(?:\\.\\d{1,3}){3}$')
-        | reject('in', ['0.0.0.0', '::', '::1'])
-        | reject('in', tailscale_dns_tailscale_resolver_ips)
-        | unique
-        | list
+        | tailscale_dns_upstreams(tailscale_dns_tailscale_resolver_ips)
       }}
     _tailscale_dns_derived_search_domains: >-
       {{
         _tailscale_dns_search_domain_candidates
-        | reject('match', '(^|\\.)ts\\.net\\.?$')
+        | reject('search', '(^|\.)ts\.net\.?$')
         | unique
         | list
       }}
-    _tailscale_dns_existing_dropin_nameservers: >-
+    _tailscale_dns_live_nameservers: >-
       {{
-        _tailscale_dns_dropin_nameserver_candidates
-        | select('match', _tailscale_dns_valid_address_pattern)
-        | reject('match', '^127(?:\.\d{1,3}){3}$')
-        | reject('match', '^::ffff:127(?:\.\d{1,3}){3}$')
-        | reject('in', ['0.0.0.0', '::', '::1'])
-        | reject('in', tailscale_dns_tailscale_resolver_ips)
-        | unique
-        | list
-      }}
-    _tailscale_dns_existing_dropin_search_domains: >-
-      {{
-        _tailscale_dns_dropin_search_domain_candidates
-        | reject('match', '(^|\.)ts\.net\.?$')
-        | unique
-        | list
+        _tailscale_dns_live_nameserver_candidates
+        | tailscale_dns_upstreams(tailscale_dns_tailscale_resolver_ips)
       }}
 
 - name: Select bootstrap resolver settings
@@ -201,62 +191,51 @@
       {{
         (
           tailscale_dns_bootstrap_nameservers
-          | map('lower')
-          | select('match', _tailscale_dns_valid_address_pattern)
-          | reject('match', '^127(?:\\.\\d{1,3}){3}$')
-          | reject('match', '^::ffff:127(?:\\.\\d{1,3}){3}$')
-          | reject('in', ['0.0.0.0', '::', '::1'])
-          | reject('in', tailscale_dns_tailscale_resolver_ips)
-          | unique
-          | list
+          | tailscale_dns_upstreams(tailscale_dns_tailscale_resolver_ips)
         )
         if tailscale_dns_bootstrap_nameservers | length > 0
-        else (
-          _tailscale_dns_derived_nameservers
-          if _tailscale_dns_derived_nameservers | length > 0
-          else _tailscale_dns_existing_dropin_nameservers
-        )
+        else _tailscale_dns_derived_nameservers
       }}
     _tailscale_dns_bootstrap_search_domains: >-
       {{
         (
           tailscale_dns_bootstrap_search_domains
           | map('lower')
-          | reject('match', '(^|\.)ts\.net\.?$')
+          | reject('search', '(^|\.)ts\.net\.?$')
           | unique
           | list
         )
         if tailscale_dns_bootstrap_search_domains | length > 0
-        else (
-          _tailscale_dns_derived_search_domains
-          if _tailscale_dns_derived_search_domains | length > 0
-          else _tailscale_dns_existing_dropin_search_domains
-        )
+        else _tailscale_dns_derived_search_domains
       }}
 
-- name: Validate the existing resolved drop-in
-  ansible.builtin.set_fact:
-    _tailscale_dns_existing_dropin_valid: >-
-      {{
-        '[Resolve]' in (
-          _tailscale_dns_resolved_dropin_content.content | default('') | b64decode
-        )
-        and _tailscale_dns_existing_dropin_nameservers | length > 0
-      }}
-
-- name: Determine whether the resolved drop-in must be managed
+- name: Determine whether a bootstrap drop-in is needed or can be retired
   ansible.builtin.set_fact:
     _tailscale_dns_dropin_needed: >-
       {{
         (_tailscale_dns_explicit_bootstrap | bool)
-        or (_tailscale_dns_migration_needed | bool)
         or (
-          (_tailscale_dns_state_marker.stat.exists | default(false))
-          and not (_tailscale_dns_resolved_dropin.stat.exists | default(false))
+          (_tailscale_dns_migration_needed | bool)
+          and _tailscale_dns_live_nameservers | length == 0
         )
-        or (
-          (_tailscale_dns_resolved_dropin.stat.exists | default(false))
-          and not (_tailscale_dns_existing_dropin_valid | bool)
+      }}
+    _tailscale_dns_remove_bootstrap: >-
+      {{
+        not (_tailscale_dns_explicit_bootstrap | bool)
+        and (_tailscale_dns_link_queries_succeeded | bool)
+        and _tailscale_dns_live_nameservers | length > 0
+        and (_tailscale_dns_resolved_dropin.stat.exists | default(false))
+        and (
+          (_tailscale_dns_inferred_bootstrap_owned | bool)
+          or (
+            (tailscale_dns_remove_legacy_bootstrap | bool)
+            and (_tailscale_dns_legacy_marker_content.content | default('') | b64decode | trim)
+                == 'managed by the tailscale_dns Ansible role'
+            and (
+              (_tailscale_dns_resolved_dropin_content.content | default('') | b64decode).splitlines()
+              | first | default('')
+            ) != _tailscale_dns_explicit_bootstrap_comment
+          )
         )
       }}
 
@@ -266,12 +245,28 @@
       - _tailscale_dns_bootstrap_nameservers | length > 0
     quiet: true
     fail_msg: >-
-      DNS migration or resolved drop-in management requires a safe upstream
-      nameserver. None was found in {{ tailscale_dns_resolv_conf_path }}. Set
+      DNS migration or explicit bootstrap configuration requires a safe upstream
+      nameserver. No usable published uplink DNS or bootstrap was available from
+      {{ tailscale_dns_resolv_conf_path }}. Set
       tailscale_dns_bootstrap_nameservers to one or more upstream DNS server IP
       addresses before rerunning.
   when:
-    - (_tailscale_dns_migration_needed | bool) or (_tailscale_dns_dropin_needed | bool)
+    - _tailscale_dns_dropin_needed | bool
+
+- name: Require inferred ownership before automatically replacing a bootstrap drop-in
+  ansible.builtin.assert:
+    that:
+      - >-
+        (_tailscale_dns_explicit_bootstrap | bool)
+        or not (_tailscale_dns_resolved_dropin.stat.exists | default(false))
+        or (_tailscale_dns_inferred_bootstrap_owned | bool)
+    quiet: true
+    fail_msg: >-
+      Refusing to replace {{ tailscale_dns_resolved_dropin_path }} without inferred
+      bootstrap ownership. Review the existing operator or explicit configuration
+      and set tailscale_dns_bootstrap_nameservers to intentionally replace it with
+      a backup. Existing global DNS is not used as a migration input.
+  when: _tailscale_dns_dropin_needed | bool
 
 - name: Inspect /etc/resolv.conf attributes before package installation
   ansible.builtin.stat:
@@ -299,6 +294,7 @@
     name: "{{ tailscale_dns_resolved_service }}"
     enabled: true
     state: started
+  when: not ansible_check_mode or (_tailscale_dns_resolved_installed | bool)
 
 - name: Check for the systemd-resolved stub resolver
   ansible.builtin.stat:
@@ -311,6 +307,7 @@
       - _tailscale_dns_stub_resolver.stat.exists
     quiet: true
     fail_msg: systemd-resolved did not create the configured stub resolver
+  when: not ansible_check_mode or (_tailscale_dns_stub_resolver.stat.exists | default(false))
 
 - name: Ensure the resolved drop-in directory exists
   ansible.builtin.file:
@@ -319,11 +316,16 @@
     mode: "0755"
   when: _tailscale_dns_dropin_needed | bool
 
-- name: Configure persistent bootstrap DNS in systemd-resolved
+- name: Configure explicit or temporary bootstrap DNS in systemd-resolved
   ansible.builtin.copy:
     dest: "{{ tailscale_dns_resolved_dropin_path }}"
     mode: "0644"
+    backup: true
     content: |
+      {{
+        _tailscale_dns_explicit_bootstrap_comment
+        if _tailscale_dns_explicit_bootstrap else _tailscale_dns_inferred_bootstrap_comment
+      }}
       [Resolve]
       DNS={{ _tailscale_dns_bootstrap_nameservers | join(' ') }}
       {% if _tailscale_dns_bootstrap_search_domains | length > 0 %}
@@ -332,21 +334,20 @@
   notify: Restart systemd-resolved
   when: _tailscale_dns_dropin_needed | bool
 
-- name: Ensure the Tailscale DNS state directory exists
-  ansible.builtin.file:
-    path: "{{ tailscale_dns_state_dir }}"
-    state: directory
-    mode: "0755"
-  when:
-    - (_tailscale_dns_dropin_needed | bool) or (_tailscale_dns_resolved_dropin.stat.exists | default(false))
-
-- name: Record ownership of the resolved configuration drop-in
+- name: Back up an owned bootstrap before handing DNS to native link integration
   ansible.builtin.copy:
-    dest: "{{ tailscale_dns_state_marker }}"
-    mode: "0644"
-    content: "managed by the tailscale_dns Ansible role\n"
-  when:
-    - (_tailscale_dns_dropin_needed | bool) or (_tailscale_dns_resolved_dropin.stat.exists | default(false))
+    src: "{{ tailscale_dns_resolved_dropin_path }}"
+    dest: "{{ tailscale_dns_resolved_dropin_path }}.bootstrap-backup"
+    remote_src: true
+    mode: preserve
+  when: _tailscale_dns_remove_bootstrap | bool
+
+- name: Retire the owned bootstrap once native per-link DNS is published
+  ansible.builtin.file:
+    path: "{{ tailscale_dns_resolved_dropin_path }}"
+    state: absent
+  notify: Restart systemd-resolved
+  when: _tailscale_dns_remove_bootstrap | bool
 
 - name: Ensure tailscaled systemd drop-in directory exists
   ansible.builtin.file:
@@ -379,7 +380,7 @@
 - name: Restart systemd-resolved before changing the resolver symlink
   ansible.builtin.meta: flush_handlers
 
-# Debian's isc-dhcp-client resolved enter/exit hooks update lease DNS data.
+# Debian's isc-dhcp-client resolved exit hook publishes DHCPv4/DHCPv6 DNS updates.
 # Do not restart networking or renew DHCP while changing the resolver symlink.
 - name: Point /etc/resolv.conf at the systemd-resolved stub resolver
   ansible.builtin.file:
@@ -396,3 +397,13 @@
     - not ansible_check_mode
     - tailscale_dns_restart_tailscaled | bool
     - _tailscale_dns_migration_needed | bool
+
+- name: Remove the legacy ownership marker after successful bootstrap handover
+  ansible.builtin.file:
+    path: "{{ tailscale_dns_state_marker }}"
+    state: absent
+  when:
+    - _tailscale_dns_remove_bootstrap | bool
+    - >-
+      (_tailscale_dns_legacy_marker_content.content | default('') | b64decode | trim)
+      == 'managed by the tailscale_dns Ansible role'

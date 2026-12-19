@@ -127,19 +127,34 @@ uv pip compile \
 ## Networking
 
 The `tailscale` play targets the dedicated `tailscale` group. On Debian-family
-systemd hosts, it enrolls Tailscale, then configures
-`systemd-resolved` with a persistent drop-in and links `/etc/resolv.conf` to the
-local stub resolver. During migration, the role preserves safe upstream DNS and
-search domains from the current resolver configuration in
-`/etc/systemd/resolved.conf.d/tailscale-dns.conf`, excluding local and Tailscale
-resolver addresses and Tailscale search domains. Inferred drop-ins are preserved
-on later runs; define
-`tailscale_dns_bootstrap_nameservers` with resolver IP addresses and optionally
-`tailscale_dns_bootstrap_search_domains` to explicitly manage their values.
-For DHCP-managed Debian hosts, the role can read `domain-name-servers` and
-`dhcp6.name-servers` values from `/var/lib/dhcp/dhclient*.leases` when the
-current resolver file contains only Tailscale DNS. Explicit bootstrap variables
-remain available for static hosts or unusual lease locations.
+systemd hosts, it enrolls Tailscale, then configures `systemd-resolved` and links
+`/etc/resolv.conf` to the local stub resolver. The role queries published per-link
+DNS with `resolvectl dns INTERFACE` on freshly discovered default IPv4/IPv6
+uplinks, excluding Tailscale and bridge interfaces. Usable live DNS avoids a new
+global snapshot; published settings are not proof of a current, valid DHCP lease.
+For static hosts, `tailscale_dns_bootstrap_nameservers` and optionally
+`tailscale_dns_bootstrap_search_domains` take priority and manage a persistent
+global drop-in at `/etc/systemd/resolved.conf.d/tailscale-dns.conf`.
+Without explicit settings or live uplink DNS, a new migration uses only safe
+upstreams and search domains from the current `resolv.conf` as a temporary
+bootstrap, excluding local/Tailscale resolvers and Tailscale search domains.
+Historical DHCP lease files and existing global drop-ins are never migration
+inputs. A stub/Quad100-only configuration fails before resolver or package
+changes with instructions to set `tailscale_dns_bootstrap_nameservers`.
+Automatic migration also refuses to overwrite an existing operator or explicit
+drop-in without new inferred ownership. Explicit bootstrap variables authorize
+intentional replacement with a backup; old global DNS is never a discovery input.
+An already-migrated host retains its existing global drop-in if no live DNS is
+available. Bootstrap cleanup requires a rerun after native per-link DNS appears:
+new inferred files carry an ownership comment and are backed up to
+`tailscale-dns.conf.bootstrap-backup` before removal. Query failures never
+authorize cleanup. Legacy marker-owned files are retained unless
+`tailscale_dns_remove_legacy_bootstrap: true` explicitly opts into the same
+backup/removal; this acknowledges that older role versions could adopt an
+existing file. Successful handover removes the legacy ownership marker so the
+opt-in cannot apply to a future operator file. Explicit configurations and
+unmarked operator files are not automatically removed or adopted. Removed global snapshots are not recreated on
+later runs of an already-migrated host.
 During a resolver migration, the role can stop `tailscaled` before changing
 `/etc/resolv.conf` and start it after the systemd-resolved stub is active.
 The `tailscale` group sets `tailscale_dns_restart_tailscaled` to `false`, so
@@ -149,11 +164,12 @@ in more specific inventory variables when the stop/start ordering is required.
 The role also installs a `tailscaled.service` drop-in that starts
 `systemd-resolved` first and restores the stub link before Tailscale starts,
 keeping resolver ownership correct across service restarts and reboots.
-When no safe upstream resolver is present for migration or drop-in creation,
-the role fails closed and instructs you to set
-`tailscale_dns_bootstrap_nameservers`. Debian's existing `isc-dhcp-client`
-systemd-resolved enter/exit hooks continue to update lease DNS data, so the play
-does not restart networking or renew DHCP.
+Debian's existing `isc-dhcp-client` systemd-resolved exit hook owns subsequent
+DHCPv4/DHCPv6 DNS updates; the role does not restart networking, renew DHCP, or
+install a custom DNS daemon. RA-only DNS requires an existing native integration
+that publishes per-link settings to resolved; this role adds no RA consumer.
+Full DHCP lease and DNS-option withdrawal lifecycle qualification remains
+separate from this migration behavior.
 
 For Komodo hosts, IPv6 forwarding configures the first available interface in
 this order: `komodo_ipv6_interface`, Ansible's default IPv6 interface, then its

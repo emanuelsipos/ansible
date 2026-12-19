@@ -1,0 +1,85 @@
+---
+- name: Reset the remigration resolver path
+  ansible.builtin.file:
+    path: /etc/tailscale-dns-test/remigration-resolv.conf
+    state: absent
+
+- name: Create a current upstream resolver for remigration
+  ansible.builtin.copy:
+    dest: /etc/tailscale-dns-test/remigration-resolv.conf
+    mode: "0644"
+    content: "nameserver 192.0.2.58\n"
+
+- name: Create the existing operator or explicit configuration
+  ansible.builtin.copy:
+    dest: "{{ tailscale_dns_resolved_dropin_path }}"
+    mode: "0644"
+    content: "{{ _tailscale_dns_remigration_case.content }}"
+
+- name: Attempt automatic remigration without inferred ownership
+  block:
+    - name: Apply automatic remigration without live DNS
+      ansible.builtin.include_role:
+        name: tailscale_dns
+        apply:
+          environment:
+            PATH: "/etc/tailscale-dns-test/bin:{{ ansible_env.PATH }}"
+      vars:
+        tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/remigration-resolv.conf
+        tailscale_dns_restart_tailscaled: false
+
+    - name: Record unexpected remigration acceptance
+      ansible.builtin.set_fact:
+        _tailscale_dns_remigration_rejected: false
+  rescue:
+    - name: Record remigration ownership rejection
+      ansible.builtin.set_fact:
+        _tailscale_dns_remigration_rejected: true
+        _tailscale_dns_remigration_failure: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: Read the protected drop-in after automatic remigration
+  ansible.builtin.slurp:
+    src: "{{ tailscale_dns_resolved_dropin_path }}"
+  register: _tailscale_dns_protected_remigration
+
+- name: Assert automatic remigration preserved operator or explicit ownership
+  ansible.builtin.assert:
+    that:
+      - _tailscale_dns_remigration_rejected
+      - "'inferred bootstrap ownership' in _tailscale_dns_remigration_failure"
+      - "'tailscale_dns_bootstrap_nameservers' in _tailscale_dns_remigration_failure"
+      - (_tailscale_dns_protected_remigration.content | b64decode) == _tailscale_dns_remigration_case.content
+    quiet: true
+
+- name: Intentionally replace the existing drop-in with explicit bootstrap settings
+  ansible.builtin.include_role:
+    name: tailscale_dns
+    apply:
+      environment:
+        PATH: "/etc/tailscale-dns-test/bin:{{ ansible_env.PATH }}"
+  vars:
+    tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/remigration-resolv.conf
+    tailscale_dns_restart_tailscaled: false
+    tailscale_dns_bootstrap_nameservers:
+      - 192.0.2.59
+      - 2001:db8::59
+
+- name: Find timestamped backups from intentional replacement
+  ansible.builtin.find:
+    paths: "{{ tailscale_dns_resolved_dropin_dir }}"
+    patterns: tailscale-dns.conf.*~
+  register: _tailscale_dns_explicit_backups
+
+- name: Read intentional replacement backups
+  ansible.builtin.slurp:
+    src: "{{ item.path }}"
+  loop: "{{ _tailscale_dns_explicit_backups.files }}"
+  register: _tailscale_dns_explicit_backup_contents
+
+- name: Assert intentional replacement backed up the exact previous configuration
+  ansible.builtin.assert:
+    that:
+      - >-
+        (_tailscale_dns_remigration_case.content | b64encode)
+        in (_tailscale_dns_explicit_backup_contents.results | map(attribute='content') | list)
+    quiet: true

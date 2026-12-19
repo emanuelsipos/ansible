@@ -3,9 +3,62 @@
   hosts: all
   vars:
     tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/resolv.conf
-    tailscale_dns_resolv_conf_target: /etc/tailscale-dns-test/stub-resolv.conf
+    tailscale_dns_resolv_conf_target: >-
+      {{
+        '/run/systemd/resolve/stub-resolv.conf'
+        if ansible_check_mode else '/etc/tailscale-dns-test/stub-resolv.conf'
+      }}
     tailscale_dns_tailscaled_service: systemd-resolved
     tailscale_dns_tailscaled_unit: tailscaled.service
-    tailscale_dns_dhcp_lease_dir: /etc/tailscale-dns-test/dhcp
   roles:
     - role: tailscale_dns
+  post_tasks:
+    - name: Verify first-install check mode without runtime artifacts
+      when: ansible_check_mode
+      block:
+        - name: Inspect runtime stub after first-install check mode
+          ansible.builtin.stat:
+            path: /run/systemd/resolve/stub-resolv.conf
+          register: _tailscale_dns_check_stub
+
+        - name: Inspect resolver fixture after first-install check mode
+          ansible.builtin.stat:
+            path: /etc/tailscale-dns-test/resolv.conf
+            follow: false
+          register: _tailscale_dns_check_resolver
+
+        - name: Gather installed packages after first-install check mode
+          ansible.builtin.package_facts:
+            manager: auto
+
+        - name: Assert first-install check mode did not create runtime state
+          ansible.builtin.assert:
+            that:
+              - "'systemd-resolved' not in ansible_facts.packages"
+              - not _tailscale_dns_check_stub.stat.exists
+              - not _tailscale_dns_check_resolver.stat.islnk
+            quiet: true
+
+        - name: Exercise the no-DNS preflight in first-install check mode
+          block:
+            - name: Check unsafe first installation
+              ansible.builtin.include_role:
+                name: tailscale_dns
+              vars:
+                tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/unsafe-resolv.conf
+
+            - name: Record unexpected unsafe check-mode acceptance
+              ansible.builtin.set_fact:
+                _tailscale_dns_unsafe_check_rejected: false
+          rescue:
+            - name: Record unsafe check-mode preflight failure
+              ansible.builtin.set_fact:
+                _tailscale_dns_unsafe_check_rejected: true
+                _tailscale_dns_unsafe_check_message: "{{ ansible_failed_result.msg | default('') }}"
+
+        - name: Assert check mode still requires safe migration DNS
+          ansible.builtin.assert:
+            that:
+              - _tailscale_dns_unsafe_check_rejected | default(false)
+              - "'tailscale_dns_bootstrap_nameservers' in _tailscale_dns_unsafe_check_message"
+            quiet: true
