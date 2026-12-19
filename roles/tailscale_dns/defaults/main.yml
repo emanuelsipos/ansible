@@ -12,10 +12,7 @@ tailscale_dns_tailscaled_service: tailscaled
 tailscale_dns_tailscaled_unit: tailscaled.service
 tailscale_dns_tailscaled_dropin_dir: "/etc/systemd/system/{{ tailscale_dns_tailscaled_unit }}.d"
 tailscale_dns_tailscaled_dropin_path: "{{ tailscale_dns_tailscaled_dropin_dir }}/tailscale-dns.conf"
-tailscale_dns_dhcp_lease_dir: /var/lib/dhcp
-tailscale_dns_dhcp_lease_patterns:
-  - dhclient*.leases
-tailscale_dns_bootstrap_from_dhcp: true
+tailscale_dns_remove_legacy_bootstrap: false
 tailscale_dns_bootstrap_nameservers: []
 tailscale_dns_bootstrap_search_domains: []
 tailscale_dns_tailscale_resolver_ips:

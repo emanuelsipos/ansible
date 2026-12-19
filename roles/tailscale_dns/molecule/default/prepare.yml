@@ -2,6 +2,10 @@
 - name: Prepare Tailscale DNS fixture
   hosts: all
   tasks:
+    - name: Refresh missing APT metadata in the disposable test container
+      ansible.builtin.apt:
+        update_cache: true
+
     - name: Remove systemd-resolved for the first-install fixture
       ansible.builtin.package:
         name: systemd-resolved
@@ -20,28 +24,28 @@
         content: |
           nameserver 127.0.0.53
 
-    - name: Create DHCP lease fixture directory
+    - name: Create stale DHCP lease fixture directory
       ansible.builtin.file:
-        path: /etc/tailscale-dns-test/dhcp
+        path: /var/lib/dhcp
         state: directory
         mode: "0755"
 
-    - name: Create DHCP lease fixture
+    - name: Create ignored historical DHCP lease fixture
       ansible.builtin.copy:
-        dest: /etc/tailscale-dns-test/dhcp/dhclient.eth0.leases
+        dest: /var/lib/dhcp/dhclient.tailscale-dns-stale.leases
         mode: "0644"
         content: |
           lease {
             option domain-name-servers 192.0.2.53;
           }
 
-    - name: Create DHCPv6 lease fixture
+    - name: Create ignored historical DHCPv6 lease fixture
       ansible.builtin.copy:
-        dest: /etc/tailscale-dns-test/dhcp/dhclient6.eth0.leases
+        dest: /var/lib/dhcp/dhclient6.tailscale-dns-stale.leases
         mode: "0644"
         content: |
           lease6 {
-            option dhcp6.name-servers fd00:10::1;
+            option dhcp6.name-servers 2001:db8::53;
           }
 
     - name: Create mutable resolver fixture
@@ -50,18 +54,24 @@
         mode: "0644"
         content: |
           search example.test tailnet.ts.net
+          nameserver 192.0.2.54
+          nameserver 2001:db8::54
+          nameserver 127.0.0.53
           nameserver 100.100.100.100
           nameserver fd7a:115c:a1e0::53
 
     - name: Create unsafe resolver fixture
       ansible.builtin.copy:
-        dest: /etc/tailscale-dns-test/unsafe-resolv.conf
+        dest: "/etc/tailscale-dns-test/{{ item }}-resolv.conf"
         mode: "0644"
         content: |
           search tailnet.ts.net
           nameserver 127.0.0.53
           nameserver 100.100.100.100
           nameserver fd7a:115c:a1e0::53
+      loop:
+        - unsafe
+        - live
 
     - name: Make resolver fixture immutable when the filesystem supports it
       ansible.builtin.command:

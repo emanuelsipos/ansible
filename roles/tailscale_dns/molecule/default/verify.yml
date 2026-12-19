@@ -55,7 +55,7 @@
         path: "{{ tailscale_dns_state_marker }}"
       register: _tailscale_dns_marker
 
-    - name: Assert systemd-resolved, resolver symlink, and persisted DNS state
+    - name: Assert current resolver bootstrap ignores historical leases
       ansible.builtin.assert:
         that:
           - "'systemd-resolved' in ansible_facts.packages"
@@ -63,14 +63,18 @@
           - "'[Resolve]' in (_tailscale_dns_dropin_before_restart.content | b64decode)"
           - "'Wants=systemd-resolved.service' in (_tailscale_dns_tailscaled_dropin.content | b64decode)"
           - "'After=systemd-resolved.service' in (_tailscale_dns_tailscaled_dropin.content | b64decode)"
-          - "'ExecStartPre=/usr/bin/ln -sfn /etc/tailscale-dns-test/stub-resolv.conf /etc/tailscale-dns-test/resolv.conf' in (_tailscale_dns_tailscaled_dropin.content | b64decode)"
-          - "'DNS=192.0.2.53' in (_tailscale_dns_dropin_before_restart.content | b64decode)"
-          - "'fd00:10::1' in (_tailscale_dns_dropin_before_restart.content | b64decode)"
+          - >-
+            'ExecStartPre=/usr/bin/ln -sfn /etc/tailscale-dns-test/stub-resolv.conf /etc/tailscale-dns-test/resolv.conf'
+            in (_tailscale_dns_tailscaled_dropin.content | b64decode)
+          - "'DNS=192.0.2.54 2001:db8::54' in (_tailscale_dns_dropin_before_restart.content | b64decode)"
+          - "'192.0.2.53' not in (_tailscale_dns_dropin_before_restart.content | b64decode)"
+          - "'2001:db8::53' not in (_tailscale_dns_dropin_before_restart.content | b64decode)"
+          - "'Temporary bootstrap inferred by' in (_tailscale_dns_dropin_before_restart.content | b64decode)"
           - "'127.0.0.53' not in (_tailscale_dns_dropin_before_restart.content | b64decode)"
           - "'100.100.100.100' not in (_tailscale_dns_dropin_before_restart.content | b64decode)"
           - "'Domains=example.test' in (_tailscale_dns_dropin_before_restart.content | b64decode)"
           - "'tailnet.ts.net' not in (_tailscale_dns_dropin_before_restart.content | b64decode)"
-          - _tailscale_dns_marker.stat.isreg
+          - not _tailscale_dns_marker.stat.exists
           - _tailscale_dns_resolv_conf.stat.islnk
           - _tailscale_dns_resolv_conf.stat.lnk_source == tailscale_dns_resolv_conf_target
         quiet: true
@@ -107,7 +111,7 @@
           ansible.builtin.assert:
             that:
               - _tailscale_dns_dropin_after_restart.content == _tailscale_dns_dropin_before_restart.content
-              - "'192.0.2.53' in _tailscale_dns_active_dns_after_restart.stdout"
+              - "'192.0.2.54' in _tailscale_dns_active_dns_after_restart.stdout"
               - "'example.test' in _tailscale_dns_active_domains_after_restart.stdout"
             quiet: true
 
@@ -120,34 +124,106 @@
         src: "{{ tailscale_dns_resolved_dropin_path }}"
       register: _tailscale_dns_dropin_after_inferred_run
 
-    - name: Assert inferred drop-in state is preserved
+    - name: Assert inferred drop-in is retained without live uplink DNS
       ansible.builtin.assert:
         that:
           - _tailscale_dns_dropin_after_inferred_run.content == _tailscale_dns_dropin_before_restart.content
+          - _tailscale_dns_live_nameservers | length == 0
+          - not _tailscale_dns_dropin_needed
         quiet: true
 
-    - name: Replace the role-owned drop-in with invalid section content
-      ansible.builtin.copy:
-        dest: "{{ tailscale_dns_resolved_dropin_path }}"
-        mode: "0644"
-        content: |
-          [Other]
-          DNS=192.0.2.55
+    - name: Require an actual default uplink for live resolved integration tests
+      ansible.builtin.assert:
+        that:
+          - _tailscale_dns_uplink_interfaces | length > 0
+        quiet: true
 
-    - name: Reapply the role to repair the malformed drop-in
+    - name: Publish real per-link DNS on the discovered default uplinks
+      ansible.builtin.command:
+        argv:
+          - resolvectl
+          - dns
+          - "{{ item }}"
+          - 192.0.2.60
+          - 2001:db8::60
+      loop: "{{ _tailscale_dns_uplink_interfaces }}"
+      changed_when: true
+
+    - name: Migrate another resolver path using live DNS without a new global snapshot
+      ansible.builtin.include_role:
+        name: tailscale_dns
+      vars:
+        tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/live-resolv.conf
+        tailscale_dns_resolved_dropin_path: /etc/systemd/resolved.conf.d/tailscale-dns-live-test.conf
+        tailscale_dns_restart_tailscaled: false
+
+    - name: Inspect the unused live migration drop-in path
+      ansible.builtin.stat:
+        path: /etc/systemd/resolved.conf.d/tailscale-dns-live-test.conf
+      register: _tailscale_dns_live_migration_dropin
+
+    - name: Assert real published IPv4 and IPv6 DNS bypass global bootstrap
+      ansible.builtin.assert:
+        that:
+          - "'192.0.2.60' in _tailscale_dns_live_nameservers"
+          - "'2001:db8::60' in _tailscale_dns_live_nameservers"
+          - _tailscale_dns_link_queries_succeeded
+          - not _tailscale_dns_live_migration_dropin.stat.exists
+          - not _tailscale_dns_dropin_needed
+        quiet: true
+
+    - name: Hand the original inferred bootstrap over to live per-link DNS
       ansible.builtin.include_role:
         name: tailscale_dns
 
-    - name: Read the repaired drop-in
-      ansible.builtin.slurp:
-        src: "{{ tailscale_dns_resolved_dropin_path }}"
-      register: _tailscale_dns_repaired_dropin
+    - name: Query actual per-link DNS immediately after the handover restart
+      ansible.builtin.command:
+        argv:
+          - resolvectl
+          - --no-pager
+          - dns
+          - "{{ item }}"
+      environment:
+        LC_ALL: C
+      loop: "{{ _tailscale_dns_uplink_interfaces }}"
+      register: _tailscale_dns_link_after_handover
+      changed_when: false
 
-    - name: Assert malformed role-owned drop-in was repaired
+    - name: Assert real per-link IPv4 and IPv6 DNS survived the resolved restart
       ansible.builtin.assert:
         that:
-          - "'[Resolve]' in (_tailscale_dns_repaired_dropin.content | b64decode)"
-          - "'DNS=192.0.2.55' in (_tailscale_dns_repaired_dropin.content | b64decode)"
+          - "'192.0.2.60' in item.stdout"
+          - "'2001:db8::60' in item.stdout"
+        quiet: true
+      loop: "{{ _tailscale_dns_link_after_handover.results }}"
+
+    - name: Inspect the retired inferred bootstrap
+      ansible.builtin.stat:
+        path: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_retired_dropin
+
+    - name: Read the inferred bootstrap backup
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}.bootstrap-backup"
+      register: _tailscale_dns_inferred_backup
+
+    - name: Reapply after handover without resurrecting global DNS
+      ansible.builtin.include_role:
+        name: tailscale_dns
+
+    - name: Inspect the global drop-in after handover rerun
+      ansible.builtin.stat:
+        path: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_handover_rerun
+
+    - name: Assert inferred bootstrap was backed up and remains retired
+      ansible.builtin.assert:
+        that:
+          - not _tailscale_dns_retired_dropin.stat.exists
+          - _tailscale_dns_inferred_backup.content == _tailscale_dns_dropin_before_restart.content
+          - not _tailscale_dns_handover_rerun.stat.exists
+          - not _tailscale_dns_dropin_needed
+          - not _tailscale_dns_remove_bootstrap
         quiet: true
 
     - name: Apply explicit bootstrap configuration
@@ -155,8 +231,12 @@
         name: tailscale_dns
       vars:
         tailscale_dns_bootstrap_nameservers:
-          - 192.0.2.54
+          - 192.0.2.61
+          - 2001:DB8::61
+          - "fe80::53%{{ _tailscale_dns_uplink_interfaces[0] }}"
+          - "::1%{{ _tailscale_dns_uplink_interfaces[0] }}"
           - 100.100.100.100
+          - FD7A:115C:A1E0::53
         tailscale_dns_bootstrap_search_domains:
           - explicit.example.test
           - tailnet.ts.net
@@ -169,38 +249,204 @@
     - name: Assert explicit bootstrap values are filtered and persisted
       ansible.builtin.assert:
         that:
-          - "'DNS=192.0.2.54' in (_tailscale_dns_explicit_dropin.content | b64decode)"
+          - "'DNS=192.0.2.61 2001:db8::61' in (_tailscale_dns_explicit_dropin.content | b64decode)"
+          - >-
+            ('fe80::53%' + _tailscale_dns_uplink_interfaces[0])
+            in (_tailscale_dns_explicit_dropin.content | b64decode)
+          - "'::1%' not in (_tailscale_dns_explicit_dropin.content | b64decode)"
           - "'100.100.100.100' not in (_tailscale_dns_explicit_dropin.content | b64decode)"
+          - "'FD7A:115C:A1E0::53' not in (_tailscale_dns_explicit_dropin.content | b64decode)"
+          - "'192.0.2.60' not in (_tailscale_dns_explicit_dropin.content | b64decode)"
+          - "'Explicit bootstrap managed by' in (_tailscale_dns_explicit_dropin.content | b64decode)"
           - "'Domains=explicit.example.test' in (_tailscale_dns_explicit_dropin.content | b64decode)"
           - "'tailnet.ts.net' not in (_tailscale_dns_explicit_dropin.content | b64decode)"
         quiet: true
 
-    - name: Remove the role-owned drop-in to simulate configuration drift
-      ansible.builtin.file:
-        path: "{{ tailscale_dns_resolved_dropin_path }}"
-        state: absent
+    - name: Reapply without explicit variables while native DNS is live
+      ansible.builtin.include_role:
+        name: tailscale_dns
 
-    - name: Verify missing role-owned drop-in fails closed
-      block:
-        - name: Reapply role after deleting its managed drop-in
-          ansible.builtin.include_role:
-            name: tailscale_dns
+    - name: Read the retained explicit drop-in
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_retained_explicit
 
-        - name: Record unexpected missing drop-in acceptance
-          ansible.builtin.set_fact:
-            _tailscale_dns_missing_dropin_rejected: false
-      rescue:
-        - name: Record missing drop-in rejection
-          ansible.builtin.set_fact:
-            _tailscale_dns_missing_dropin_rejected: true
-            _tailscale_dns_missing_dropin_failure: >-
-              {{ ansible_failed_result.msg | default('') }}
-
-    - name: Assert missing role-owned drop-in requires bootstrap DNS
+    - name: Assert explicit configuration is never inferred cleanup material
       ansible.builtin.assert:
         that:
-          - _tailscale_dns_missing_dropin_rejected | default(false)
-          - "'tailscale_dns_bootstrap_nameservers' in _tailscale_dns_missing_dropin_failure"
+          - _tailscale_dns_retained_explicit.content == _tailscale_dns_explicit_dropin.content
+        quiet: true
+
+    - name: Create the legacy ownership marker directory
+      ansible.builtin.file:
+        path: "{{ tailscale_dns_state_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Create an old role ownership marker
+      ansible.builtin.copy:
+        dest: "{{ tailscale_dns_state_marker }}"
+        mode: "0644"
+        content: "managed by the tailscale_dns Ansible role\n"
+
+    - name: Check legacy cleanup opt-in still protects new explicit configuration
+      ansible.builtin.include_role:
+        name: tailscale_dns
+      vars:
+        tailscale_dns_remove_legacy_bootstrap: true
+
+    - name: Read explicit configuration after legacy cleanup opt-in
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_explicit_after_legacy_opt_in
+
+    - name: Assert explicit configuration survives legacy opt-in
+      ansible.builtin.assert:
+        that:
+          - _tailscale_dns_explicit_after_legacy_opt_in.content == _tailscale_dns_explicit_dropin.content
+        quiet: true
+
+    - name: Create an untagged legacy global drop-in
+      ansible.builtin.copy:
+        dest: "{{ tailscale_dns_resolved_dropin_path }}"
+        mode: "0644"
+        content: |
+          [Resolve]
+          DNS=192.0.2.55
+
+    - name: Reapply without opting into legacy cleanup
+      ansible.builtin.include_role:
+        name: tailscale_dns
+
+    - name: Read the retained legacy drop-in
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_legacy_dropin
+
+    - name: Assert legacy ownership alone never authorizes cleanup or adoption
+      ansible.builtin.assert:
+        that:
+          - "(_tailscale_dns_legacy_dropin.content | b64decode) == '[Resolve]\nDNS=192.0.2.55\n'"
+          - not _tailscale_dns_remove_bootstrap
+        quiet: true
+
+    - name: Opt into backed-up legacy bootstrap removal
+      ansible.builtin.include_role:
+        name: tailscale_dns
+      vars:
+        tailscale_dns_remove_legacy_bootstrap: true
+
+    - name: Inspect the removed legacy global drop-in
+      ansible.builtin.stat:
+        path: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_removed_legacy
+
+    - name: Read the legacy bootstrap backup
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}.bootstrap-backup"
+      register: _tailscale_dns_legacy_backup
+
+    - name: Inspect the legacy ownership marker after successful handover
+      ansible.builtin.stat:
+        path: "{{ tailscale_dns_state_marker }}"
+      register: _tailscale_dns_retired_legacy_marker
+
+    - name: Assert legacy removal requires opt-in and preserves its contents
+      ansible.builtin.assert:
+        that:
+          - not _tailscale_dns_removed_legacy.stat.exists
+          - _tailscale_dns_legacy_backup.content == _tailscale_dns_legacy_dropin.content
+          - not _tailscale_dns_retired_legacy_marker.stat.exists
+        quiet: true
+
+    - name: Create an unmarked operator-owned global drop-in
+      ansible.builtin.copy:
+        dest: "{{ tailscale_dns_resolved_dropin_path }}"
+        mode: "0644"
+        content: |
+          [Resolve]
+          DNS=192.0.2.56
+
+    - name: Reapply with legacy cleanup opt-in but no ownership marker
+      ansible.builtin.include_role:
+        name: tailscale_dns
+      vars:
+        tailscale_dns_remove_legacy_bootstrap: true
+
+    - name: Read the untouched operator drop-in
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_operator_dropin
+
+    - name: Inspect whether the operator file was adopted
+      ansible.builtin.stat:
+        path: "{{ tailscale_dns_state_marker }}"
+      register: _tailscale_dns_operator_marker
+
+    - name: Assert an unmarked operator drop-in is neither removed nor adopted
+      ansible.builtin.assert:
+        that:
+          - "(_tailscale_dns_operator_dropin.content | b64decode) == '[Resolve]\nDNS=192.0.2.56\n'"
+          - not _tailscale_dns_operator_marker.stat.exists
+        quiet: true
+
+    - name: Create a test-only command directory for failed DNS queries
+      ansible.builtin.file:
+        path: /etc/tailscale-dns-test/bin
+        state: directory
+        mode: "0755"
+
+    - name: Provide a test-only failing resolvectl binary
+      ansible.builtin.copy:
+        dest: /etc/tailscale-dns-test/bin/resolvectl
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          exit 1
+
+    - name: Test automatic and explicit remigration ownership
+      ansible.builtin.include_tasks: tasks/remigration.yml
+      loop:
+        - name: operator
+          content: |
+            [Resolve]
+            DNS=192.0.2.56
+        - name: explicit
+          content: |
+            # Explicit bootstrap managed by the tailscale_dns Ansible role
+            [Resolve]
+            DNS=192.0.2.61
+      loop_control:
+        loop_var: _tailscale_dns_remigration_case
+        label: "{{ _tailscale_dns_remigration_case.name }}"
+
+    - name: Create an owned inferred bootstrap for the query failure test
+      ansible.builtin.copy:
+        dest: "{{ tailscale_dns_resolved_dropin_path }}"
+        mode: "0644"
+        content: |
+          # Temporary bootstrap inferred by the tailscale_dns Ansible role
+          [Resolve]
+          DNS=192.0.2.57
+
+    - name: Reapply with failing live DNS queries
+      ansible.builtin.include_role:
+        name: tailscale_dns
+        apply:
+          environment:
+            PATH: "/etc/tailscale-dns-test/bin:{{ ansible_env.PATH }}"
+
+    - name: Read the inferred bootstrap after query failure
+      ansible.builtin.slurp:
+        src: "{{ tailscale_dns_resolved_dropin_path }}"
+      register: _tailscale_dns_query_failure_dropin
+
+    - name: Assert query errors retain the existing bootstrap
+      ansible.builtin.assert:
+        that:
+          - not _tailscale_dns_link_queries_succeeded
+          - not _tailscale_dns_remove_bootstrap
+          - "'DNS=192.0.2.57' in (_tailscale_dns_query_failure_dropin.content | b64decode)"
         quiet: true
 
     - name: Read immutable fixture support marker
@@ -224,6 +470,9 @@
         - name: Apply role with an unsafe resolver fixture
           ansible.builtin.include_role:
             name: tailscale_dns
+            apply:
+              environment:
+                PATH: "/etc/tailscale-dns-test/bin:{{ ansible_env.PATH }}"
           vars:
             tailscale_dns_resolved_package: molecule-tailscale-dns-not-installed
             tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/unsafe-resolv.conf
@@ -253,6 +502,9 @@
         - name: Apply role to an unsafe resolver path with resolved installed
           ansible.builtin.include_role:
             name: tailscale_dns
+            apply:
+              environment:
+                PATH: "/etc/tailscale-dns-test/bin:{{ ansible_env.PATH }}"
           vars:
             tailscale_dns_resolv_conf_path: /etc/tailscale-dns-test/unsafe-resolv.conf
 
