@@ -1,0 +1,65 @@
+---
+- name: Prepare
+  hosts: all
+  tasks:
+    - name: Refresh APT package metadata
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: Create Docker uplink fixture state directory
+      ansible.builtin.file:
+        path: /run/docker-uplink-test
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install fixture curl and systemd tests
+      ansible.builtin.copy:
+        src: "../../tests/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - src: fixtures/curl.py
+          dest: /usr/local/bin/docker-uplink-test-curl
+        - src: test_systemd.py
+          dest: /usr/local/bin/docker-uplink-test-systemd
+
+    - name: Install dummy Docker service without dockerd
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Dummy Docker daemon for uplink gate tests
+          StartLimitIntervalSec=60s
+          StartLimitBurst=2
+          [Service]
+          Type=simple
+          ExecStartPre=/usr/bin/test ! -e /run/docker-uplink-test/daemon-fail
+          ExecStart=/usr/bin/sleep infinity
+
+    - name: Install dummy Docker activation socket
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/docker.socket
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Dummy Docker socket for uplink gate tests
+          [Socket]
+          ListenStream=/run/docker-uplink-test.sock
+          SocketMode=0600
+
+    - name: Seed successful offline curl response
+      ansible.builtin.copy:
+        dest: /run/docker-uplink-test/response.json
+        owner: root
+        group: root
+        mode: "0644"
+        content: '{"default": {"status": "204"}}'

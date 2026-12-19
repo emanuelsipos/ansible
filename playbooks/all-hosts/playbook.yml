@@ -12,6 +12,12 @@
     - role: zsh
       tags: [base, zsh]
 
+- name: Docker uplink readiness
+  hosts: docker_uplink_gate
+  tags: [komodo, docker, docker_uplink]
+  roles:
+    - role: docker_uplink_gate
+
 - name: Komodo hosts
   hosts: komodo
   tags: [komodo]
@@ -69,6 +75,11 @@
           "net/ipv6/conf/{{ _komodo_ipv6_interface }}/accept_ra": "2"
       tags: [networking, sysctl]
   roles:
+    - role: sysctl
+      tags: [networking, sysctl]
+      vars:
+        sysctl_settings: "{{ _komodo_sysctl }}"
+        sysctl_drop_in_file: "/etc/sysctl.d/99-ipv6-forwarding.conf"
     - role: geerlingguy.docker
       tags: [docker]
       vars:
@@ -82,11 +93,6 @@
             max-file: "3"
     - role: docker_storage_policy
       tags: [docker, docker_storage]
-    - role: sysctl
-      tags: [networking, sysctl]
-      vars:
-        sysctl_settings: "{{ _komodo_sysctl }}"
-        sysctl_drop_in_file: "/etc/sysctl.d/99-ipv6-forwarding.conf"
 
 - name: Pangolin access-log rotation
   hosts: pangolin

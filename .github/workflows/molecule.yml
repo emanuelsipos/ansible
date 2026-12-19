@@ -26,6 +26,7 @@ jobs:
         role:
           - apt_archive_policy
           - docker_storage_policy
+          - docker_uplink_gate
           - github_release_download
           - journald_retention
           - pangolin_access_log_rotation
@@ -53,6 +54,9 @@ jobs:
         run: >-
           ansible-galaxy collection install
           --requirements-file playbooks/all-hosts/requirements.yml
+      - name: Test Docker uplink helper and input validation
+        if: matrix.role == 'docker_uplink_gate'
+        run: python -m unittest discover -s roles/docker_uplink_gate/tests -p 'test_helper.py' -v
       - name: Run Molecule
         working-directory: roles/${{ matrix.role }}
         env:

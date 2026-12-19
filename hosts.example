@@ -33,3 +33,8 @@ edge-01
 application-01
 application-02
 backup-01
+
+# Opt in only Docker hosts that must wait for outbound HTTPS before starting.
+[docker_uplink_gate]
+edge-01
+application-01

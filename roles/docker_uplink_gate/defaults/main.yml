@@ -1,0 +1,4 @@
+---
+docker_uplink_gate_endpoints:
+  - https://connectivitycheck.gstatic.com/generate_204
+  - https://cp.cloudflare.com/generate_204

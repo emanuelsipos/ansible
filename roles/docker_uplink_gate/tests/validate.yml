@@ -1,0 +1,11 @@
+---
+- name: Validate local Docker uplink gate configuration without installation
+  hosts: localhost
+  gather_facts: false
+  become: false
+  vars:
+    ansible_facts:
+      os_family: Debian
+      service_mgr: systemd
+  roles:
+    - role: docker_uplink_gate

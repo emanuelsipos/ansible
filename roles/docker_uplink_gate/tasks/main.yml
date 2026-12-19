@@ -1,0 +1,75 @@
+---
+- name: Validate Docker uplink gate platform and settings
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == 'Debian'
+      - ansible_facts['service_mgr'] == 'systemd'
+      - docker_uplink_gate_endpoints is sequence
+      - docker_uplink_gate_endpoints is not string
+      - docker_uplink_gate_endpoints is not mapping
+      - docker_uplink_gate_endpoints | length > 0
+    quiet: true
+    fail_msg: Invalid Docker uplink gate platform or settings
+  tags: [docker, docker_uplink, docker_uplink_validate]
+
+- name: Validate Docker uplink gate endpoints
+  ansible.builtin.assert:
+    that:
+      - item is string
+      - item is match('^https://[^/?#\s@]+([/?][^\s#]*)?$')
+      - not item is search('[\r\n]')
+    quiet: true
+    fail_msg: Docker uplink gate endpoints must be HTTPS URLs without credentials, whitespace, or fragments
+  loop: "{{ docker_uplink_gate_endpoints }}"
+  tags: [docker, docker_uplink, docker_uplink_validate]
+
+- name: Install Docker uplink gate dependencies
+  ansible.builtin.apt:
+    name:
+      - curl
+      - ca-certificates
+    state: present
+  tags: [docker, docker_uplink]
+
+- name: Install Docker uplink wait helper
+  ansible.builtin.template:
+    src: docker-uplink-wait.j2
+    dest: /usr/local/sbin/docker-uplink-wait
+    owner: root
+    group: root
+    mode: "0755"
+    validate: /bin/sh -n %s
+  tags: [docker, docker_uplink]
+
+- name: Install Docker uplink gate service
+  ansible.builtin.template:
+    src: docker-uplink.service.j2
+    dest: /etc/systemd/system/docker-uplink.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for Docker uplink gate
+  tags: [docker, docker_uplink]
+
+- name: Create Docker service drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [docker, docker_uplink]
+
+- name: Install Docker uplink dependency
+  ansible.builtin.template:
+    src: 20-internet-uplink.conf.j2
+    dest: /etc/systemd/system/docker.service.d/20-internet-uplink.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for Docker uplink gate
+  tags: [docker, docker_uplink]
+
+- name: Apply Docker uplink gate units without starting services
+  ansible.builtin.meta: flush_handlers
+  tags: [docker, docker_uplink]

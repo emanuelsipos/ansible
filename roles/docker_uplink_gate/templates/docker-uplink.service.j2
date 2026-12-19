@@ -1,0 +1,15 @@
+[Unit]
+Description=Wait for an HTTPS internet uplink before Docker starts
+Wants=network-online.target
+After=network-online.target nss-lookup.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/docker-uplink-wait
+TimeoutStartSec=infinity
+TimeoutStopSec=10s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full

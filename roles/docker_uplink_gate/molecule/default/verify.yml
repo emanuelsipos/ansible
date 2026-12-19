@@ -1,0 +1,40 @@
+---
+- name: Verify
+  hosts: all
+  tasks:
+    - name: Check installed helper shell syntax
+      ansible.builtin.command: /bin/sh -n /usr/local/sbin/docker-uplink-wait
+      changed_when: false
+
+    - name: Verify installed systemd units
+      ansible.builtin.command:
+        argv:
+          - systemd-analyze
+          - verify
+          - /etc/systemd/system/docker-uplink.service
+          - /etc/systemd/system/docker.service
+          - /etc/systemd/system/docker.socket
+      changed_when: false
+
+    - name: Require the disposable dummy Docker container before replacing curl
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - >-
+            import runpy;
+            runpy.run_path('/usr/local/bin/docker-uplink-test-systemd')['require_fixture']()
+      changed_when: false
+
+    - name: Replace curl with the offline fixture after converge and idempotence
+      ansible.builtin.copy:
+        src: /usr/local/bin/docker-uplink-test-curl
+        dest: /usr/bin/curl
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Exercise offline Docker uplink service lifecycle
+      ansible.builtin.command: /usr/bin/python3 /usr/local/bin/docker-uplink-test-systemd -v
+      changed_when: false

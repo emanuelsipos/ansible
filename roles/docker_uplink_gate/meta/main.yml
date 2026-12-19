@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  author: emanuelsipos
+  namespace: emanuelsipos
+  role_name: docker_uplink_gate
+  description: Wait for a verified HTTPS internet uplink before each Docker start
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Debian
+      versions: [bookworm]
+dependencies: []

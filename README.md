@@ -126,6 +126,22 @@ uv pip compile \
 
 ## Networking
 
+The optional `docker_uplink_gate` inventory group applies a host-side HTTPS
+readiness gate before Docker starts. Its play runs before Docker installation,
+and required host networking sysctls are applied before the Docker role starts
+the daemon. Only add hosts whose normal DNS and uplink work independently of
+their Docker containers. At least one configured URL must return HTTP `204`
+over verified HTTPS using IPv4. Probes have fixed timeouts and retry indefinitely.
+The host still boots while Docker waits. This does not monitor later outages
+or prove Docker bridge egress, and existing live-restored containers are not
+stopped. See the [role documentation](roles/docker_uplink_gate/README.md).
+
+The gate role reloads systemd without restarting Docker. For a passive rollout
+on already provisioned hosts, run only its `docker_uplink` tag. A full
+`all-hosts` run retains the Docker installation role's existing service actions.
+Production membership and any endpoint overrides belong in Semaphore inventory;
+the checked-in inventory contains generic examples only.
+
 The `tailscale` play targets the dedicated `tailscale` group. On Debian-family
 systemd hosts, it enrolls Tailscale, then configures
 `systemd-resolved` with a persistent drop-in and links `/etc/resolv.conf` to the

@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+probe() {
+    if status=$(/usr/bin/curl -q \
+        --ipv4 \
+        --silent --proto '=https' --globoff \
+        --proxy '' --noproxy '*' \
+        --connect-timeout 3 \
+        --max-time 7 \
+        --output /dev/null --write-out '%{http_code}' \
+        --url "$1" 2>/dev/null); then
+        [ "$status" = '204' ]
+    else
+        return 1
+    fi
+}
+
+failures=0
+while :; do
+{% for endpoint in docker_uplink_gate_endpoints %}
+    if probe {{ endpoint | quote }}; then
+        printf '%s\n' 'docker-uplink: HTTPS uplink ready'
+        exit 0
+    fi
+{% endfor %}
+    # One initial message, then one per twelve failed rounds.
+    if [ "$failures" -eq 0 ]; then
+        printf '%s\n' 'docker-uplink: waiting for HTTPS uplink'
+    fi
+    failures=$(( (failures + 1) % 12 ))
+    sleep 5
+done
